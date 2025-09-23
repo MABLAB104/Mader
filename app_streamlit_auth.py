@@ -9,7 +9,6 @@ from datetime import date, datetime, timedelta
 
 # ================== PAGE CONFIG ==================
 st.set_page_config(page_title="Dashboard-Mader", layout="wide")
-
 # ================== Auth (users & roles) ==================
 def _login():
     st.session_state.setdefault("_user", None)
@@ -51,7 +50,6 @@ def _collect_state_for_save():
     data["history"]       = st.session_state.get("history", [])
     data["worktime"]      = df_rows("worktime_df")
     return data
-
 def _autosave_now():
     try:
         payload = _collect_state_for_save()
@@ -77,7 +75,9 @@ TVA_MATIERES = 0.055
 PFU_TAUX = 0.30
 HOLDING_QPFC = 0.05
 IS_TAUX = 0.25
+
 FALAFEL_ING_NAME = "Falafels (3 pcs)"
+FALAFEL_PCS_PER_SANDWICH = 3  # portion utilisée dans un sandwich
 
 DEFAULT_FALAFEL_RECIPE = {
     "yield_pieces": 74,
@@ -105,7 +105,6 @@ def _parse_dmy(s: str) -> date:
 
 def _month_key(d: date) -> str:
     return d.strftime("%Y-%m")
-
 # ---------- Conversion "1 pce = XXX g" dans la colonne note ----------
 def _parse_piece_to_g(note: str) -> float:
     if not note:
@@ -134,7 +133,6 @@ def _build_catalog_from_ingredients_and_recipe():
         if nm:
             catalog.setdefault(nm, un)
     return catalog
-
 def _ensure_stock_initialized():
     """Si le stock est vide, auto-remplit à partir du catalogue."""
     df = st.session_state.stock_df
@@ -164,14 +162,14 @@ def _init_state():
             "prix_vente": "4.0",
             "loyer": "1283", "salaires": "3318", "comptable": "300",
             "electricite": "200", "autres": "120",
-            "extra_hr": "0", "assurance": "0",   # nouveaux paramètres fixes
+            "extra_hr": "0", "assurance": "0",
             "mult_min": "2.5", "mult_max": "3.5",
         }
     if "ingredients_df" not in st.session_state:
         st.session_state.ingredients_df = pd.DataFrame([
             [FALAFEL_ING_NAME, 1, "unit", "", "", "Calcul via recette"],
             ["Pain pita", 1, "unit", "", "0.12", ""],
-            ["Houmous", 1, "pce", "", "2.0", "1 pce = 370 g"],  # exemple conversion
+            ["Houmous", 1, "pce", "", "2.0", "1 pce = 370 g"],
             ["Salade iceberg", 30, "g", "2.9", "", ""],
         ], columns=["name","qty_per_sandwich","unit","price_per_kg","price_per_unit","note"])
     if "recipe_header" not in st.session_state:
@@ -204,6 +202,81 @@ def _init_state():
     _ensure_stock_initialized()
 
 _init_state()
+# ================== PATCH: Calcul MPx (fonctions manquantes) ==================
+def _euros_for_qty(qty, unit, price_per_kg, price_per_unit, note=""):
+    """Retourne le coût en € pour `qty` exprimé dans `unit` (g|unit|pce)."""
+    qty = _to_float(qty)
+    unit = (unit or "").strip().lower() or "g"
+    ppk = _to_float(price_per_kg)
+    ppu = _to_float(price_per_unit)
+    grams_per_pce = _parse_piece_to_g(note)
+
+    if unit in ("g", "gram", "grams"):
+        if ppk > 0:
+            return (qty / 1000.0) * ppk
+        if ppu > 0 and grams_per_pce > 0:
+            return qty * (ppu / grams_per_pce)
+        return 0.0
+
+    if unit in ("unit", "u", "pce", "piece", "pièce", "pcs", "pc"):
+        if ppu > 0:
+            return qty * ppu
+        if ppk > 0 and grams_per_pce > 0:
+            return (qty * grams_per_pce / 1000.0) * ppk
+        return 0.0
+
+    if ppk > 0:
+        return (qty / 1000.0) * ppk
+    return 0.0
+def _recipe_total_cost_and_per_piece():
+    """Calcule coût total de la recette de falafels et coût par pièce."""
+    df = st.session_state.get("recipe_df", pd.DataFrame())
+    header = st.session_state.get("recipe_header", {})
+    if df is None or df.empty:
+        return 0.0, 0.0
+    total = 0.0
+    for _, r in df.iterrows():
+        q = _to_float(r.get("qty", 0))
+        un = str(r.get("unit", "g") or "g").lower()
+        ppk = r.get("price_per_kg", 0)
+        ppu = r.get("price_per_unit", 0)
+        note = r.get("note", "")
+        total += _euros_for_qty(q, un, ppk, ppu, note)
+    pieces = max(1.0, _to_float(header.get("yield_pieces", 1)))
+    return total, (total / pieces)
+
+def _falafel_portion_cost():
+    """Coût de 3 pièces (portion sandwich)."""
+    _, per_piece = _recipe_total_cost_and_per_piece()
+    return per_piece * FALAFEL_PCS_PER_SANDWICH
+def mpx_breakdown_detailed():
+    """
+    Détail €/sandwich par ingrédient à partir de la table 'ingredients_df'.
+    'Falafels (3 pcs)' est évalué via la recette.
+    """
+    out = []
+    df = st.session_state.get("ingredients_df", pd.DataFrame())
+    if df is None or df.empty:
+        return out
+    for _, r in df.iterrows():
+        name = str(r.get("name","")).strip()
+        qty  = _to_float(r.get("qty_per_sandwich", 0))
+        unit = str(r.get("unit","g") or "g").lower()
+        ppk  = r.get("price_per_kg", 0)
+        ppu  = r.get("price_per_unit", 0)
+        note = r.get("note", "")
+
+        if name == FALAFEL_ING_NAME:
+            cost = _falafel_portion_cost()  # 1 "unit" = portion 3 pcs
+        else:
+            cost = _euros_for_qty(qty, unit, ppk, ppu, note)
+
+        out.append([name, round(cost, 4)])
+    return out
+
+def mpx_total_euros():
+    """Somme des coûts €/sandwich sur l'ensemble des ingrédients."""
+    return round(sum(v for _, v in mpx_breakdown_detailed()), 4)
 # ================== Logique métier (intégration Extra HR + Assurance) ==================
 def compute_all(do_prefill_first_run: bool = True):
     if do_prefill_first_run and not st.session_state.first_prefill_done:
@@ -223,7 +296,6 @@ def compute_all(do_prefill_first_run: bool = True):
     assurance = _to_float(st.session_state.params.get("assurance", 0))
     mult_min = _to_float(st.session_state.params["mult_min"])
     mult_max = _to_float(st.session_state.params["mult_max"])
-
     # Chiffres clés
     ca_cumule = ca_du_jour + ca_cumule_j_1
     moyenne_jour = ca_cumule / max(1,jour_index)
@@ -241,7 +313,6 @@ def compute_all(do_prefill_first_run: bool = True):
     marge_var = 1.0 - (mpx_total/prix_vente if prix_vente>0 else 0)
     be_ca_mensuel = (charges_fixes/marge_var) if marge_var>0 else 0.0
     be_pct = (be_ca_mensuel/ca_mensuel) if ca_mensuel>0 else 0.0
-
     # Simulation IS/URSSAF simplifiée
     def _is_monthly(p):
         if p<=0: return 0.0
@@ -289,8 +360,7 @@ with st.sidebar:
 ALL_TABS = ["Paramètres", "Ingrédients", "Recette", "Stock", "Résultats", "Historique", "Worktime", "Sauvegarde"]
 VISIBLE_TABS = ALL_TABS if ROLE == "owner" else ["Paramètres", "Stock", "Worktime"]
 tabs = st.tabs(VISIBLE_TABS)
-
-# ---------- Paramètres ----------
+    # ---------- Paramètres ----------
 with tabs[VISIBLE_TABS.index("Paramètres")]:
     p = st.session_state.params
     if ROLE == "owner":
@@ -316,6 +386,7 @@ with tabs[VISIBLE_TABS.index("Paramètres")]:
         st.info("Saisir uniquement le **CA du jour**.")
         p["ca_du_jour"] = st.text_input("CA du jour (€)", p["ca_du_jour"], on_change=_autosave_now)
     st.session_state.params = p
+
 # ---------- Ingrédients (owner uniquement) ----------
 if "Ingrédients" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Ingrédients")]:
@@ -359,7 +430,18 @@ if "Recette" in VISIBLE_TABS:
                 st.rerun()
         with c2:
             st.download_button("Exporter Recette CSV", st.session_state.recipe_df.to_csv(index=False).encode("utf-8"), "recette.csv","text/csv")
-# ---------- Résultats (owner uniquement) ----------
+
+# ---------- Stock ----------
+if "Stock" in VISIBLE_TABS:
+    with tabs[VISIBLE_TABS.index("Stock")]:
+        st.subheader("Gestion du stock")
+        st.caption("Saisis prix/kg ou prix/unité. La colonne 'conso_jour' est libre.")
+        st.session_state.stock_df = st.data_editor(
+            st.session_state.stock_df, num_rows="dynamic", use_container_width=True, key="stock_editor"
+        )
+        _autosave_now()
+
+# ---------- Résultats ----------
 if "Résultats" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Résultats")]:
         if st.button("Calculer (Executive Summary)"):
@@ -378,19 +460,68 @@ if "Résultats" in VISIBLE_TABS:
             with col3:
                 st.metric("Valo (k€)", f"{k['valo_min_k']:.0f} – {k['valo_max_k']:.0f}")
                 st.metric("Net dispo", f"{k['net_salaire']:.0f} €")
-
             with st.expander("Détail MPx"):
                 st.dataframe(pd.DataFrame(k["mpx_detail"], columns=["Ingrédient","€/sandwich"]), use_container_width=True)
-# ---------- Sauvegarde (owner uniquement) ----------
+
+# ---------- Historique ----------
+if "Historique" in VISIBLE_TABS:
+    with tabs[VISIBLE_TABS.index("Historique")]:
+        st.subheader("Historique des snapshots")
+        colH1, colH2 = st.columns(2)
+        with colH1:
+            st.write("Enregistre un snapshot pour suivre l'évolution.")
+            if st.session_state.get("kpis") and st.button("Ajouter le snapshot du moment"):
+                snap = {
+                    "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "params": {**st.session_state.params},
+                    "kpis": {**st.session_state.kpis},
+                }
+                st.session_state.history.append(snap)
+                _autosave_now()
+                st.success("Snapshot ajouté.")
+        with colH2:
+            if st.session_state.history:
+                df_hist = pd.json_normalize(st.session_state.history, sep=".")
+                st.dataframe(df_hist, use_container_width=True)
+                st.download_button("Exporter l'historique (CSV)",
+                    df_hist.to_csv(index=False).encode("utf-8"),
+                    "historique.csv","text/csv", use_container_width=True)
+            else:
+                st.info("Aucun snapshot pour le moment.")
+
+# ---------- Worktime ----------
+if "Worktime" in VISIBLE_TABS:
+    with tabs[VISIBLE_TABS.index("Worktime")]:
+        st.subheader("Gestion des heures")
+        st.caption("Colonnes : date, employee, contract_type, hour_type, h_matin, h_apm, hour_cost, paid, approved, project.")
+        st.session_state.worktime_df = st.data_editor(
+            st.session_state.worktime_df, num_rows="dynamic", use_container_width=True, key="worktime_editor"
+        )
+        df = st.session_state.worktime_df.copy()
+        for col in ["h_matin", "h_apm", "hour_cost"]:
+            if col not in df.columns:
+                df[col] = 0.0
+        try:
+            df["h_total"] = df.get("h_matin", 0).fillna(0).astype(float) + df.get("h_apm", 0).fillna(0).astype(float)
+        except Exception:
+            df["h_total"] = 0.0
+        try:
+            total_cost = float((df["h_total"].astype(float) * df["hour_cost"].astype(float)).sum())
+        except Exception:
+            total_cost = 0.0
+        colW1, colW2, colW3 = st.columns(3)
+        with colW1: st.metric("Total heures", f"{df['h_total'].sum():.2f} h")
+        with colW2: st.metric("Coût horaire moyen", f"{(df['hour_cost'].replace(0, pd.NA).astype(float).mean(skipna=True) or 0):.2f} €")
+        with colW3: st.metric("Coût total période", f"{total_cost:.2f} €")
+        if st.button("Sauvegarder les heures"): 
+            st.session_state.worktime_df = df; _autosave_now(); st.success("Heures sauvegardées.")
+
+# ---------- Sauvegarde ----------
 if "Sauvegarde" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Sauvegarde")]:
         st.subheader("Sauvegardes & Restauration")
-
         _autosave_now()
-
-        st.markdown("**Dernière autosauvegarde JSON**")
-        _autosave_download_widget()
-
+        st.markdown("**Dernière autosauvegarde JSON**"); _autosave_download_widget()
         st.markdown("**Exporter un snapshot complet maintenant**")
         try:
             snapshot = _collect_state_for_save()
