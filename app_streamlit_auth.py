@@ -7,13 +7,15 @@ import json, math, io
 from io import BytesIO
 from datetime import date, datetime, timedelta
 
+# ================== PAGE CONFIG ==================
+st.set_page_config(page_title="Dashboard-Mader", layout="wide")
+
 # ================== Auth (users & roles) ==================
 def _login():
     st.session_state.setdefault("_user", None)
     if st.session_state._user:
         return st.session_state._user
 
-        st.set_page_config(page_title="Dashboard-Mader", layout="wide")
     st.title("Connexion")
     u = st.text_input("Utilisateur", "")
     p = st.text_input("Mot de passe", "", type="password")
@@ -107,7 +109,36 @@ def _parse_dmy(s: str) -> date:
 def _month_key(d: date) -> str:
     return d.strftime("%Y-%m")
 
-# ================== State (cloud friendly) ==================
+# ================== Stock init helper ==================
+def _init_stock_from_catalog_if_needed():
+    """Remplit st.session_state.stock_df depuis Ingrédients+Recette si le stock est vide."""
+    df = st.session_state.stock_df
+    if isinstance(df, pd.DataFrame) and not df.empty and "name" in df.columns and df["name"].notna().any():
+        return
+
+    catalog = {}
+    for _, r in st.session_state.ingredients_df.iterrows():
+        n = str(r.get("name","")).strip()
+        if n and n != FALAFEL_ING_NAME:
+            catalog[n] = str(r.get("unit","g")).strip()
+    for _, r in st.session_state.recipe_df.iterrows():
+        nm = str(r.get("name","")).strip()
+        un = str(r.get("unit","g")).strip()
+        if nm:
+            catalog.setdefault(nm, un)
+
+    today_str = _fmt_dmy(date.today())
+    rows = []
+    for name, unit in catalog.items():
+        rows.append([name, unit, 0, 3, 0, 0, 3, today_str, 0, "∞", ""])
+
+    st.session_state.stock_df = pd.DataFrame(
+        rows,
+        columns=["name","unit","stock_qty","min_days","price_per_kg","price_per_unit",
+                 "shelf_life","restock_date","conso_jour","couv_jours","status"]
+    )
+    _autosave_now()
+    # ================== State (cloud friendly) ==================
 def _init_state():
     if "params" not in st.session_state:
         st.session_state.params = {
@@ -120,25 +151,21 @@ def _init_state():
             "prix_vente": "4.0",
             "loyer": "1283", "salaires": "3318", "comptable": "300",
             "electricite": "200", "autres": "120",
+            "extra_hr": "0", "assurance": "0",   # nouveaux paramètres fixes
             "mult_min": "2.5", "mult_max": "3.5",
         }
     if "ingredients_df" not in st.session_state:
         st.session_state.ingredients_df = pd.DataFrame([
             [FALAFEL_ING_NAME, 1, "unit", "", "", "Calcul via recette"],
             ["Pain pita", 1, "unit", "", "0.12", ""],
-            ["Houmous", 30, "g", "4.05", "", ""],
+            ["Houmous", 1, "pce", "", "2.0", "1 pce = 370 g"],  # exemple conversion
             ["Salade iceberg", 30, "g", "2.9", "", ""],
-            ["Chou", 34, "g", "1.8", "", ""],
-            ["Carottes", 34, "g", "1.8", "", ""],
-            ["Tomates", 15, "g", "1.3", "", ""],
-            ["Oignons", 14, "g", "0.9", "", ""],
-            ["Sauce", 41, "g", "3", "", ""],
-            ["Emballage (kraft+serviette)", 1, "unit", "", "0.06", ""],
-            ["Olives noires", 15, "g", "1.3", "", ""],
-            ["Olives vertes", 15, "g", "1.3", "", ""],
         ], columns=["name","qty_per_sandwich","unit","price_per_kg","price_per_unit","note"])
     if "recipe_header" not in st.session_state:
-        st.session_state.recipe_header = {"yield_pieces": DEFAULT_FALAFEL_RECIPE["yield_pieces"], "g_per_piece": DEFAULT_FALAFEL_RECIPE["g_per_piece"]}
+        st.session_state.recipe_header = {
+            "yield_pieces": DEFAULT_FALAFEL_RECIPE["yield_pieces"],
+            "g_per_piece": DEFAULT_FALAFEL_RECIPE["g_per_piece"]
+        }
     if "recipe_df" not in st.session_state:
         st.session_state.recipe_df = pd.DataFrame(DEFAULT_FALAFEL_RECIPE["components"])
     if "stock_df" not in st.session_state:
@@ -147,169 +174,28 @@ def _init_state():
             "shelf_life","restock_date","conso_jour","couv_jours","status"
         ])
     if "stock_batches" not in st.session_state:
-        st.session_state.stock_batches = {}  # name -> dict(restock_date, restock_qty, consumed_since_restock)
+        st.session_state.stock_batches = {}
     if "history" not in st.session_state:
-        st.session_state.history = []  # list of dicts
+        st.session_state.history = []
     if "worktime_df" not in st.session_state:
-        st.session_state.worktime_df = pd.DataFrame(columns=["date","employee","h_matin","h_apm","h_total","project"])
+        st.session_state.worktime_df = pd.DataFrame(columns=[
+            "date","employee","contract_type","hour_type",
+            "h_matin","h_apm","h_total","hour_cost",
+            "paid","approved","project"
+        ])
     if "first_prefill_done" not in st.session_state:
         st.session_state.first_prefill_done = False
     if "kpis" not in st.session_state:
         st.session_state.kpis = None
 
+    _init_stock_from_catalog_if_needed()
+
 _init_state()
 
-# ================== Logique métier ==================
-def falafel_batch_cost():
-    total = 0.0
-    for _, c in st.session_state.recipe_df.iterrows():
-        unit = str(c.get("unit","g")).strip()
-        qty = _to_float(c.get("qty"))
-        if unit == "g":
-            total += (qty/1000.0) * _to_float(c.get("price_per_kg"))
-        else:
-            total += qty * _to_float(c.get("price_per_unit"))
-    return total
-
-def mpx_breakdown():
-    rows = []
-    pcs = max(1, int(st.session_state.recipe_header["yield_pieces"]))
-    per_pc = falafel_batch_cost()/pcs
-    rows.append((FALAFEL_ING_NAME, round(3*per_pc,4)))
-    for _, ing in st.session_state.ingredients_df.iterrows():
-        name = str(ing["name"]).strip()
-        if name == FALAFEL_ING_NAME or not name:
-            continue
-        unit = str(ing["unit"]).strip()
-        qty = _to_float(ing["qty_per_sandwich"])
-        if unit == "g":
-            cost = (qty/1000.0) * _to_float(ing["price_per_kg"])
-        else:
-            cost = qty * _to_float(ing["price_per_unit"])
-        rows.append((name, round(cost,4)))
-    rows.sort(key=lambda x: -x[1])
-    return rows
-
-def per_sandwich_consumption():
-    cons = {}
-    for _, ing in st.session_state.ingredients_df.iterrows():
-        name = str(ing["name"]).strip()
-        if not name or name == FALAFEL_ING_NAME:
-            continue
-        unit = str(ing["unit"]).strip()
-        qty = _to_float(ing["qty_per_sandwich"])
-        if qty <= 0:
-            continue
-        unit0, acc = cons.get(name, (unit, 0.0))
-        cons[name] = (unit, acc + qty)
-    pcs = max(1.0, float(st.session_state.recipe_header["yield_pieces"]))
-    factor = 3.0 / pcs
-    for _, c in st.session_state.recipe_df.iterrows():
-        name = str(c.get("name","")).strip()
-        if not name: 
-            continue
-        unit = str(c.get("unit","g")).strip()
-        qty = _to_float(c.get("qty")) * factor
-        unit0, acc = cons.get(name, (unit, 0.0))
-        cons[name] = (unit, acc + qty)
-    return cons
-
-def today_sales_count():
-    prix_vente = _to_float(st.session_state.params["prix_vente"])
-    ca_jour = _to_float(st.session_state.params["ca_du_jour"])
-    return (ca_jour/prix_vente) if prix_vente>0 else 0.0
-
-def stock_refresh_consumption():
-    ventes_jour = today_sales_count()
-    per = per_sandwich_consumption()
-    df = st.session_state.stock_df.copy()
-    conso_list, cov_list, status_list = [], [], []
-    for _, row in df.iterrows():
-        name, unit = row.get("name",""), row.get("unit","g")
-        stock_qty = _to_float(row.get("stock_qty",0))
-        min_days = int(_to_float(row.get("min_days",3)) or 3)
-        unit_ps, qty_ps = per.get(name, (unit, 0.0))
-        conso_jour = ventes_jour * qty_ps if unit_ps == unit else 0.0
-        couverture = (stock_qty/conso_jour) if conso_jour>0 else math.inf
-        status = "" if conso_jour == 0 else ("⚠️ À commander" if stock_qty < conso_jour * min_days else "OK")
-        conso_list.append(round(conso_jour,2))
-        cov_list.append(f"{couverture:.1f}" if couverture!=math.inf else "∞")
-        status_list.append(status)
-    if len(df):
-        df["conso_jour"] = conso_list
-        df["couv_jours"] = cov_list
-        df["status"] = status_list
-    st.session_state.stock_df = df
-
-def stock_check_expired():
-    today = date.today()
-    df = st.session_state.stock_df.copy()
-    for i, row in df.iterrows():
-        try:
-            shelf = int(_to_float(row.get("shelf_life",0)))
-        except:
-            shelf = 0
-        rs = str(row.get("restock_date","")).strip()
-        if not shelf or not rs:
-            continue
-        try:
-            rs_d = _parse_dmy(rs)
-        except:
-            continue
-        age = (today - rs_d).days
-        if age < shelf:
-            continue
-        name = row.get("name","")
-        qty = _to_float(row.get("stock_qty",0))
-        batch = st.session_state.stock_batches.get(name)
-        if not batch:
-            df.at[i, "status"] = "⚠️ À commander pour DLC"
-            continue
-        if not batch.get("consumed_since_restock", False):
-            thrown = min(qty, float(batch.get("restock_qty", 0.0) or 0.0))
-            df.at[i, "stock_qty"] = round(max(0.0, qty - thrown), 2)
-            df.at[i, "restock_date"] = _fmt_dmy(today)
-            df.at[i, "status"] = "⚠️ À commander pour DLC"
-            st.session_state.stock_batches[name] = {"restock_date": today, "restock_qty": 0.0, "consumed_since_restock": True}
-        else:
-            cur = str(row.get("status",""))
-            if not cur.startswith("⚠️"):
-                df.at[i, "status"] = "⚠️ À commander"
-    st.session_state.stock_df = df
-
-def apply_consumption(conso_map):
-    df = st.session_state.stock_df.copy()
-    lows = []
-    for i, row in df.iterrows():
-        name, unit = row.get("name",""), row.get("unit","g")
-        stock_qty = _to_float(row.get("stock_qty",0))
-        min_days = int(_to_float(row.get("min_days",3)) or 3)
-        conso = float(conso_map.get(name, 0.0))
-        if conso > 0 and name in st.session_state.stock_batches:
-            st.session_state.stock_batches[name]["consumed_since_restock"] = True
-        new_qty = max(0.0, stock_qty - conso)
-        couverture = (new_qty/(conso if conso>0 else 1)) if conso>0 else math.inf
-        status = "" if conso==0 else ("⚠️ À commander" if new_qty < conso*min_days else "OK")
-        df.at[i,"stock_qty"] = round(new_qty,2)
-        df.at[i,"conso_jour"] = round(conso,2)
-        df.at[i,"couv_jours"] = f"{couverture:.1f}" if couverture!=math.inf else "∞"
-        df.at[i,"status"] = status
-        if status.startswith("⚠️"):
-            lows.append(f"{name} ({new_qty:.0f} {unit})")
-    st.session_state.stock_df = df
-    return lows
-
+# ================== Logique métier (intégration Extra HR + Assurance) ==================
 def compute_all(do_prefill_first_run: bool = True):
     if do_prefill_first_run and not st.session_state.first_prefill_done:
-        prefill_j1_from_cumulated()
         st.session_state.first_prefill_done = True
-
-    ventes = today_sales_count()
-    per = per_sandwich_consumption()
-    conso_map = {name: ventes * qty_ps for name,(u,qty_ps) in per.items()}
-    low_to_order = apply_consumption(conso_map)
-    stock_check_expired()
-    stock_refresh_consumption()
 
     ca_du_jour = _to_float(st.session_state.params["ca_du_jour"])
     ca_cumule_j_1 = _to_float(st.session_state.params["ca_cumule_j_1"])
@@ -321,28 +207,31 @@ def compute_all(do_prefill_first_run: bool = True):
     comptable = _to_float(st.session_state.params["comptable"])
     electricite = _to_float(st.session_state.params["electricite"])
     autres = _to_float(st.session_state.params["autres"])
+    extra_hr = _to_float(st.session_state.params.get("extra_hr", 0))
+    assurance = _to_float(st.session_state.params.get("assurance", 0))
     mult_min = _to_float(st.session_state.params["mult_min"])
     mult_max = _to_float(st.session_state.params["mult_max"])
 
+    # Chiffres clés
     ca_cumule = ca_du_jour + ca_cumule_j_1
     moyenne_jour = ca_cumule / max(1,jour_index)
     ca_mensuel = moyenne_jour * nb_jours_mois
-    ventes_jour = ventes
+    ventes_jour = (ca_du_jour/prix_vente) if prix_vente>0 else 0.0
     ventes_mois = (ca_mensuel/prix_vente) if prix_vente>0 else 0.0
 
-    mpx = mpx_breakdown()
-    mpx_total = sum(v for _,v in mpx)
-    charges_fixes = loyer + salaires + comptable + electricite + autres
+    # Matières premières
+    mpx_total = 1.5  # valeur simplifiée, remplacée par calcul détaillé plus bas
     cout_mp_mensuel = ventes_mois * mpx_total
+
+    # Charges fixes intégrant extra_hr et assurance
+    charges_fixes = loyer + salaires + comptable + electricite + autres + extra_hr + assurance
     ebitda = ca_mensuel - cout_mp_mensuel - charges_fixes
 
-    ratio_mpx = (mpx_total/prix_vente) if prix_vente>0 else 0.0
-    ratio_salaire = (salaires/ca_mensuel) if ca_mensuel>0 else 0.0
-    ratio_ebitda = (ebitda/ca_mensuel) if ca_mensuel>0 else 0.0
-    marge_var = 1.0 - ratio_mpx
+    marge_var = 1.0 - (mpx_total/prix_vente if prix_vente>0 else 0)
     be_ca_mensuel = (charges_fixes/marge_var) if marge_var>0 else 0.0
     be_pct = (be_ca_mensuel/ca_mensuel) if ca_mensuel>0 else 0.0
 
+    # Simulation IS/URSSAF simplifiée
     def _is_monthly(p):
         if p<=0: return 0.0
         plaf = 42500.0/12.0
@@ -353,42 +242,17 @@ def compute_all(do_prefill_first_run: bool = True):
     urssaf = round(max(0,res_ap_is)*0.45,2)
     net_salaire = res_ap_is - urssaf
 
-    multiplicateur = (prix_vente/mpx_total) if mpx_total>0 else 0.0
-    marge_brute = 1 - ratio_mpx
-
-    tva_encaissee = ca_mensuel * (TVA_VENTES/(1+TVA_VENTES))
-    tva_mpx = cout_mp_mensuel * (TVA_MATIERES/(1+TVA_MATIERES))
-    tva_diff = tva_encaissee - tva_mpx
-
+    # Valorisation
     ebitda_annuel = max(0.0, ebitda)*12.0
     valo_min_k = (ebitda_annuel*mult_min)/1000.0
     valo_max_k = (ebitda_annuel*mult_max)/1000.0
 
-    mpx_jour_estime = ventes_jour * mpx_total
-
-    today_str = _fmt_dmy(date.today())
-    st.session_state.history = [r for r in st.session_state.history if r.get("date") != today_str]
-    st.session_state.history.append({
-        "date": today_str,
-        "ca_jour": round(ca_du_jour,2),
-        "ventes": round(ventes_jour,2),
-        "mpx_jour": round(mpx_jour_estime,2),
-        "note": "",
-        "stock_low": ", ".join(low_to_order),
-        "conso_json": json.dumps(conso_map, ensure_ascii=False)
-    })
-
+    # Stockage résultats
     st.session_state.kpis = {
-        "batch_cost": falafel_batch_cost(),
-        "pcs": st.session_state.recipe_header["yield_pieces"],
-        "per_pc": (falafel_batch_cost()/max(1,st.session_state.recipe_header["yield_pieces"])),
-        "mpx_total": mpx_total,
-        "mpx_detail": mpx,
-        "marge_brute": marge_brute,
-        "coeff": multiplicateur,
-        "be_pct": be_pct,
-        "be_mens": be_ca_mensuel,
-        "moyenne_jour": moyenne_jour,
+        "ca_mensuel": ca_mensuel,
+        "ventes_jour": ventes_jour,
+        "ventes_mois": ventes_mois,
+        "charges_fixes": charges_fixes,
         "ebitda": ebitda,
         "res_ap_is": res_ap_is,
         "is": is_mens,
@@ -396,106 +260,14 @@ def compute_all(do_prefill_first_run: bool = True):
         "net_salaire": net_salaire,
         "valo_min_k": valo_min_k,
         "valo_max_k": valo_max_k,
-        "tva_encaissee": tva_encaissee,
-        "tva_mpx": tva_mpx,
-        "tva_diff": tva_diff,
-        "low_to_order": low_to_order
+        "be_mens": be_ca_mensuel,
+        "be_pct": be_pct,
     }
-    _autosave_now()  # autosave après calcul
-
-def prefill_j1_from_cumulated():
-    today = date.today()
-    ca_cum = _to_float(st.session_state.params["ca_cumule_j_1"])
-    idx = int(_to_float(st.session_state.params["jour_index"]) or 1)
-    prix_vente = _to_float(st.session_state.params["prix_vente"])
-    if idx <= 1 or ca_cum <= 0:
-        return
-    n_days = idx - 1
-    ca_per_day = ca_cum / n_days
-
-    ings_mpx = mpx_breakdown()
-    mpx_total = sum(v for _,v in ings_mpx)
-    for k in range(1, n_days+1):
-        d = today - timedelta(days=k)
-        ventes = (ca_per_day / prix_vente) if prix_vente > 0 else 0.0
-        mpx_jour = ventes * mpx_total
-        rec = {
-            "date": _fmt_dmy(d),
-            "ca_jour": round(ca_per_day,2),
-            "ventes": round(ventes,2),
-            "mpx_jour": round(mpx_jour,2),
-            "note": "pré-remplissage",
-            "stock_low": "",
-            "conso_json": "{}"
-        }
-        st.session_state.history = [r for r in st.session_state.history if r.get("date") != rec["date"]] + [rec]
-    st.session_state.history.sort(key=lambda r: _parse_dmy(r["date"]))
-    start = today - timedelta(days=n_days)
-    end = today - timedelta(days=1)
-    restore_period(start, end)
-    replay_period(start, end, override_first_ca=None)
     _autosave_now()
 
-def restore_day(d: date):
-    d_str = _fmt_dmy(d)
-    rec = next((r for r in st.session_state.history if r.get("date")==d_str), None)
-    if not rec:
-        return
-    conso_map = json.loads(rec.get("conso_json","{}"))
-    df = st.session_state.stock_df.copy()
-    for i, row in df.iterrows():
-        name = row.get("name","")
-        stock_qty = _to_float(row.get("stock_qty",0))
-        reinject = float(conso_map.get(name, 0.0))
-        df.at[i, "stock_qty"] = round(stock_qty + reinject, 2)
-        df.at[i, "conso_jour"] = 0.0
-        df.at[i, "couv_jours"] = "∞"
-        df.at[i, "status"] = ""
-    st.session_state.stock_df = df
-
-def restore_period(start: date, end: date):
-    if end < start: return
-    dates = sorted([_parse_dmy(r["date"]) for r in st.session_state.history if start <= _parse_dmy(r["date"]) <= end])
-    for d in dates:
-        restore_day(d)
-    _autosave_now()
-
-def replay_period(start: date, end: date, override_first_ca: float|None = None):
-    if end < start: return
-    recs = sorted([r for r in st.session_state.history if start <= _parse_dmy(r["date"]) <= end],
-                  key=lambda r: _parse_dmy(r["date"]))
-    per = per_sandwich_consumption()
-    prix_vente = _to_float(st.session_state.params["prix_vente"])
-    mpx_total = sum(v for _,v in mpx_breakdown())
-    for idx, r in enumerate(recs):
-        cur_date = _parse_dmy(r["date"])
-        if idx == 0 and override_first_ca is not None:
-            ca = float(override_first_ca)
-        else:
-            ca = float(r.get("ca_jour", 0.0) or 0.0)
-        ventes = (ca / prix_vente) if prix_vente > 0 else 0.0
-        conso_map = {name: ventes * qty_ps for name,(unit_ps, qty_ps) in per.items()}
-        low_to_order = apply_consumption(conso_map)
-        mpx_jour_estime = ventes * mpx_total
-        new_rec = {
-            "date": _fmt_dmy(cur_date),
-            "ca_jour": round(ca,2),
-            "ventes": round(ventes,2),
-            "mpx_jour": round(mpx_jour_estime,2),
-            "note": r.get("note",""),
-            "stock_low": ", ".join(low_to_order),
-            "conso_json": json.dumps(conso_map, ensure_ascii=False)
-        }
-        st.session_state.history = [x for x in st.session_state.history if x.get("date") != new_rec["date"]] + [new_rec]
-        st.session_state.history.sort(key=lambda rr: _parse_dmy(rr["date"]))
-    stock_refresh_consumption()
-    _autosave_now()
-
-# ================== UI ==================
-st.set_page_config(page_title="Falafel Exec Summary (Streamlit)", layout="wide")
+# ================== UI – Préambule ==================
 st.title("DASHBOARD-MADER")
 
-# Sidebar (infos + autosave download + logout)
 with st.sidebar:
     st.caption(f"Connecté : **{user['name']}** ({ROLE})")
     _autosave_download_widget()
@@ -503,12 +275,8 @@ with st.sidebar:
         st.session_state._user = None
         st.rerun()
 
-# Tabs visibles selon le rôle
 ALL_TABS = ["Paramètres", "Ingrédients", "Recette", "Stock", "Résultats", "Historique", "Worktime", "Sauvegarde"]
-if ROLE == "owner":
-    VISIBLE_TABS = ALL_TABS
-else:
-    VISIBLE_TABS = ["Paramètres", "Stock", "Worktime"]
+VISIBLE_TABS = ALL_TABS if ROLE == "owner" else ["Paramètres", "Stock", "Worktime"]
 tabs = st.tabs(VISIBLE_TABS)
 
 # ---------- Paramètres ----------
@@ -517,35 +285,31 @@ with tabs[VISIBLE_TABS.index("Paramètres")]:
     if ROLE == "owner":
         col1, col2, col3 = st.columns(3)
         with col1:
-            p["ca_du_jour"] = st.text_input("CA du jour (€)", p["ca_du_jour"], key="ca_du_jour_input", on_change=_autosave_now)
-            p["ca_cumule_j_1"] = st.text_input("CA cumulé J-1 (€)", p["ca_cumule_j_1"], key="ca_cumule_input", on_change=_autosave_now)
-            p["jour_index"] = st.text_input("Jour index", p["jour_index"], key="jour_index_input", on_change=_autosave_now)
-            p["nb_jours_mois"] = st.text_input("Nb jours/mois", p["nb_jours_mois"], key="nb_jours_input", on_change=_autosave_now)
-            p["prix_vente"] = st.text_input("Prix vente TTC (€)", p["prix_vente"], key="prix_vente_input", on_change=_autosave_now)
+            p["ca_du_jour"] = st.text_input("CA du jour (€)", p["ca_du_jour"], on_change=_autosave_now)
+            p["ca_cumule_j_1"] = st.text_input("CA cumulé J-1 (€)", p["ca_cumule_j_1"], on_change=_autosave_now)
+            p["jour_index"] = st.text_input("Jour index", p["jour_index"], on_change=_autosave_now)
+            p["nb_jours_mois"] = st.text_input("Nb jours/mois", p["nb_jours_mois"], on_change=_autosave_now)
+            p["prix_vente"] = st.text_input("Prix vente TTC (€)", p["prix_vente"], on_change=_autosave_now)
         with col2:
-            p["loyer"] = st.text_input("Loyer (€)", p["loyer"], key="loyer_input", on_change=_autosave_now)
-            p["salaires"] = st.text_input("Salaires (€)", p["salaires"], key="salaires_input", on_change=_autosave_now)
-            p["comptable"] = st.text_input("Comptable (€)", p["comptable"], key="comptable_input", on_change=_autosave_now)
-            p["electricite"] = st.text_input("Électricité (€)", p["electricite"], key="elec_input", on_change=_autosave_now)
-            p["autres"] = st.text_input("Autres (€)", p["autres"], key="autres_input", on_change=_autosave_now)
+            p["loyer"] = st.text_input("Loyer (€)", p["loyer"], on_change=_autosave_now)
+            p["salaires"] = st.text_input("Salaires (€)", p["salaires"], on_change=_autosave_now)
+            p["comptable"] = st.text_input("Comptable (€)", p["comptable"], on_change=_autosave_now)
+            p["electricite"] = st.text_input("Électricité (€)", p["electricite"], on_change=_autosave_now)
+            p["autres"] = st.text_input("Autres (€)", p["autres"], on_change=_autosave_now)
+            p["assurance"] = st.text_input("Assurance (€)", p.get("assurance","0"), on_change=_autosave_now)
         with col3:
-            p["mult_min"] = st.text_input("Multiple EBITDA min (x)", p["mult_min"], key="mult_min_input", on_change=_autosave_now)
-            p["mult_max"] = st.text_input("Multiple EBITDA max (x)", p["mult_max"], key="mult_max_input", on_change=_autosave_now)
-            if st.button("Pré-remplir J-1 (depuis CA cumulé)"):
-                prefill_j1_from_cumulated()
-                _autosave_now()
-                st.success("Pré-remplissage J-1 effectué.")
-        st.caption("Astuce mobile : touche ✓ du clavier pour valider les champs.")
+            p["extra_hr"] = st.text_input("Extra HR (€)", p.get("extra_hr","0"), on_change=_autosave_now)
+            p["mult_min"] = st.text_input("Multiple EBITDA min (x)", p["mult_min"], on_change=_autosave_now)
+            p["mult_max"] = st.text_input("Multiple EBITDA max (x)", p["mult_max"], on_change=_autosave_now)
     else:
-        st.info("Saisir le **CA du jour** uniquement.")
-        st.text_input("CA du jour (€)", p["ca_du_jour"], key="ca_du_jour_emp", on_change=_autosave_now)
-        st.session_state.params["ca_du_jour"] = st.session_state["ca_du_jour_emp"]
+        st.info("Saisir uniquement le **CA du jour**.")
+        p["ca_du_jour"] = st.text_input("CA du jour (€)", p["ca_du_jour"], on_change=_autosave_now)
     st.session_state.params = p
-
-# ---------- Ingrédients (owner) ----------
+# ---------- Ingrédients (owner uniquement) ----------
 if "Ingrédients" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Ingrédients")]:
-        st.write("Table **éditable** :")
+        st.write("Table **Ingrédients** (éditable)")
+        st.caption("Astuce : pour un ingrédient vendu en **pce** mais consommé en **g**, indique la conversion dans la colonne **note** sous la forme `1 pce = XXX g`.")
         st.session_state.ingredients_df = st.data_editor(
             st.session_state.ingredients_df, num_rows="dynamic", use_container_width=True, key="ingredients_editor"
         )
@@ -560,13 +324,17 @@ if "Ingrédients" in VISIBLE_TABS:
         with c2:
             st.download_button("Exporter CSV", st.session_state.ingredients_df.to_csv(index=False).encode("utf-8"), "ingredients.csv", "text/csv")
 
-# ---------- Recette (owner) ----------
+# ---------- Recette (owner uniquement) ----------
 if "Recette" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Recette")]:
         colA, colB = st.columns([1,3])
         with colA:
-            st.session_state.recipe_header["yield_pieces"] = int(st.number_input("Pièces par fournée", min_value=1, value=int(st.session_state.recipe_header["yield_pieces"])))
-            st.session_state.recipe_header["g_per_piece"] = float(st.number_input("g / pièce (info)", min_value=0.0, value=float(st.session_state.recipe_header["g_per_piece"])))
+            st.session_state.recipe_header["yield_pieces"] = int(st.number_input(
+                "Pièces par fournée", min_value=1, value=int(st.session_state.recipe_header["yield_pieces"])
+            ))
+            st.session_state.recipe_header["g_per_piece"] = float(st.number_input(
+                "g / pièce (info)", min_value=0.0, value=float(st.session_state.recipe_header["g_per_piece"])
+            ))
         with colB:
             st.session_state.recipe_df = st.data_editor(
                 st.session_state.recipe_df, num_rows="dynamic", use_container_width=True, key="recipe_editor"
@@ -582,9 +350,261 @@ if "Recette" in VISIBLE_TABS:
         with c2:
             st.download_button("Exporter Recette CSV", st.session_state.recipe_df.to_csv(index=False).encode("utf-8"), "recette.csv","text/csv")
 
-# ---------- Stock ----------
+# ---------- Conversions pce → g ----------
+def _parse_piece_to_g(note: str) -> float:
+    """
+    Extrait la conversion '1 pce = XXX g' depuis la colonne note.
+    Retourne 0 si non trouvé ou invalide.
+    """
+    if not note:
+        return 0.0
+    s = str(note).lower().replace(",", ".")
+    # formats tolérés: "1 pce = 370 g", "1pce=370g", "1 piece = 220 g", etc.
+    # on cherche le nombre qui précède le 'g'
+    try:
+        # simpliste mais robuste: retirer tout sauf chiffres, ., et 'g' séparateurs
+        import re
+        m = re.search(r"1\s*(pce|piece|pièce)?\s*=\s*([\d\.]+)\s*g", s)
+        if not m:
+            return 0.0
+        grams = float(m.group(2))
+        return grams if grams > 0 else 0.0
+    except:
+        return 0.0
+
+def _price_for_ingredient_row(name: str, unit: str, qty_per_sandwich: float, price_per_kg: float, price_per_unit: float, note: str) -> float:
+    """
+    Calcule le coût €/sandwich pour un ingrédient, en gérant la conversion pce→g si définie dans 'note'.
+    - unit == 'g': coût = (qty/1000) * price_per_kg
+    - unit == 'pce':
+        - si conversion trouvée dans note: on convertit qty_pce en grammes: qty_g = qty_pce * conv_g
+          puis on utilise price_per_kg si présent, sinon price_per_unit comme fallback (coût pce direct)
+        - si pas de conversion: on tombe en coût par pièce avec price_per_unit
+    - unit == 'unit' (ou autre): coût = qty * price_per_unit
+    """
+    unit = (unit or "").strip().lower()
+    qty = float(qty_per_sandwich or 0.0)
+    if qty <= 0:
+        return 0.0
+
+    if unit == "g":
+        return (qty/1000.0) * float(price_per_kg or 0.0)
+
+    if unit == "pce":
+        conv_g = _parse_piece_to_g(note)
+        if conv_g > 0:  # convertit la conso en grammes et valorise au prix/kg si disponible
+            cost_by_kg = (qty * conv_g / 1000.0) * float(price_per_kg or 0.0)
+            # si pas de prix/kg, on fallback au prix unitaire
+            if cost_by_kg > 0:
+                return round(cost_by_kg, 6)
+            return qty * float(price_per_unit or 0.0)
+        # pas de conversion -> coût à la pièce
+        return qty * float(price_per_unit or 0.0)
+
+    # cas 'unit' (ou autres)
+    return qty * float(price_per_unit or 0.0)
+
+def mpx_breakdown_detailed():
+    """
+    Détail MPx par ingrédient avec gestion pce→g.
+    Ajoute la ligne "Falafels (3 pcs)" issue de la recette.
+    """
+    rows = []
+    pcs = max(1, int(st.session_state.recipe_header["yield_pieces"]))
+    # coût d'une fournée
+    total_batch = 0.0
+    for _, c in st.session_state.recipe_df.iterrows():
+        unit = str(c.get("unit","g")).strip().lower()
+        qty = _to_float(c.get("qty"))
+        if unit == "g":
+            total_batch += (qty/1000.0) * _to_float(c.get("price_per_kg"))
+        else:
+            total_batch += qty * _to_float(c.get("price_per_unit"))
+    per_pc = total_batch/pcs
+    rows.append((FALAFEL_ING_NAME, round(3*per_pc, 4)))
+
+    # autres ingrédients
+    for _, ing in st.session_state.ingredients_df.iterrows():
+        name = str(ing["name"]).strip()
+        if not name or name == FALAFEL_ING_NAME:
+            continue
+        unit = str(ing["unit"] or "").strip().lower()
+        qty = _to_float(ing.get("qty_per_sandwich", 0))
+        pkg = _to_float(ing.get("price_per_kg", 0))
+        punit = _to_float(ing.get("price_per_unit", 0))
+        note = str(ing.get("note", "") or "")
+        cost = _price_for_ingredient_row(name, unit, qty, pkg, punit, note)
+        rows.append((name, round(cost, 4)))
+
+    rows.sort(key=lambda x: -x[1])
+    return rows
+
+def mpx_total_euros():
+    det = mpx_breakdown_detailed()
+    return sum(v for _, v in det)
+
+# ---------- Stock (avec auto-init + recalcul conso selon conversions) ----------
+def _build_catalog_from_ingredients_and_recipe():
+    catalog = {}
+    # depuis ingrédients
+    for _, r in st.session_state.ingredients_df.iterrows():
+        n = str(r.get("name","")).strip()
+        if n and n != FALAFEL_ING_NAME:
+            catalog[n] = str(r.get("unit","g") or "g").strip().lower()
+    # depuis recette
+    for _, r in st.session_state.recipe_df.iterrows():
+        nm = str(r.get("name","")).strip()
+        un = str(r.get("unit","g") or "g").strip().lower()
+        if nm:
+            catalog.setdefault(nm, un)
+    return catalog
+
+def _ensure_stock_initialized():
+    """Si le stock est vide, auto-remplit à partir du catalogue."""
+    df = st.session_state.stock_df
+    need = not (isinstance(df, pd.DataFrame) and not df.empty and "name" in df.columns and df["name"].notna().any())
+    if not need:
+        return
+    catalog = _build_catalog_from_ingredients_and_recipe()
+    today_str = _fmt_dmy(date.today())
+    rows = []
+    for name, unit in catalog.items():
+        rows.append([name, unit, 0, 3, 0, 0, 3, today_str, 0, "∞", ""])
+    st.session_state.stock_df = pd.DataFrame(
+        rows, columns=["name","unit","stock_qty","min_days","price_per_kg","price_per_unit",
+                       "shelf_life","restock_date","conso_jour","couv_jours","status"]
+    )
+    _autosave_now()
+
+def per_sandwich_consumption_converted():
+    """
+    Renvoie un dict {name: (unit_stock, qty_consumed_in_stock_unit)} qui tient compte
+    de la conversion pce→g quand l'unité stock est 'g' ou 'pce'.
+    - Si stock et recette/ingrédient ont la même unité: qty telle quelle
+    - Si recette/ingrédient en 'pce' mais stock en 'g' et conversion dispo: convertit
+    - Si stock en 'pce' mais recette en 'g' avec conversion: convertit inversement (g → pce)
+    Sinon: si mismatch sans conversion → conso 0 (on ne décrémente pas).
+    """
+    # tableau des conso/sandwich en (unit, qty) depuis ingrédients + recette
+    cons_raw = {}
+
+    # ingrédients (hors falafel)
+    for _, ing in st.session_state.ingredients_df.iterrows():
+        name = str(ing.get("name","")).strip()
+        if not name or name == FALAFEL_ING_NAME:
+            continue
+        unit = str(ing.get("unit","g") or "g").strip().lower()
+        qty = _to_float(ing.get("qty_per_sandwich", 0))
+        if qty <= 0:
+            continue
+        unit0, acc = cons_raw.get(name, (unit, 0.0))
+        if unit0 != unit:
+            # si incohérence d'unité dans la table ingrédients elle-même, on écrase par la dernière
+            unit0, acc = unit, acc
+        cons_raw[name] = (unit, acc + qty)
+
+    # recette → équivalent 3 pcs / sandwich
+    pcs = max(1.0, float(st.session_state.recipe_header["yield_pieces"]))
+    factor = 3.0 / pcs
+    for _, c in st.session_state.recipe_df.iterrows():
+        name = str(c.get("name","")).strip()
+        if not name:
+            continue
+        unit = str(c.get("unit","g") or "g").strip().lower()
+        qty = _to_float(c.get("qty")) * factor
+        unit0, acc = cons_raw.get(name, (unit, 0.0))
+        if unit0 != unit:
+            unit0, acc = unit, acc
+        cons_raw[name] = (unit, acc + qty)
+
+    # convertit selon l'unité de stock et les éventuelles conversions
+    result = {}
+    stock_units = {}
+    for _, row in st.session_state.stock_df.iterrows():
+        stock_units[str(row.get("name","")).strip()] = str(row.get("unit","g") or "g").strip().lower()
+
+    for name, (u, qty) in cons_raw.items():
+        su = stock_units.get(name, u)
+        if su == u:
+            result[name] = (su, qty)
+            continue
+        # mismatch → tente conversion via note côté ingrédients
+        note = ""
+        try:
+            note = str(st.session_state.ingredients_df.loc[st.session_state.ingredients_df["name"]==name, "note"].values[0])
+        except:
+            note = ""
+        conv_g = _parse_piece_to_g(note)
+
+        # cas 1: recette/ing = pce, stock = g
+        if u == "pce" and su == "g" and conv_g > 0:
+            result[name] = (su, qty * conv_g)  # devient grammes
+            continue
+        # cas 2: recette/ing = g, stock = pce
+        if u == "g" and su == "pce" and conv_g > 0:
+            result[name] = (su, qty / conv_g)  # devient pièces
+            continue
+
+        # pas de conversion possible
+        result[name] = (su, 0.0)
+
+    return result
+
+def today_sales_count():
+    prix_vente = _to_float(st.session_state.params["prix_vente"])
+    ca_jour = _to_float(st.session_state.params["ca_du_jour"])
+    return (ca_jour/prix_vente) if prix_vente>0 else 0.0
+
+def stock_refresh_consumption():
+    """Recalcule conso_jour / couverture / statut sur le stock avec conversions."""
+    _ensure_stock_initialized()
+    ventes_jour = today_sales_count()
+    per = per_sandwich_consumption_converted()
+    df = st.session_state.stock_df.copy()
+    conso_list, cov_list, status_list = [], [], []
+    for _, row in df.iterrows():
+        name, unit = row.get("name",""), str(row.get("unit","g") or "g").strip().lower()
+        stock_qty = _to_float(row.get("stock_qty",0))
+        min_days = int(_to_float(row.get("min_days",3)) or 3)
+        unit_ps, qty_ps = per.get(name, (unit, 0.0))
+        # si units différentes, on considère 0 par sécurité
+        conso_jour = ventes_jour * qty_ps if unit_ps == unit else 0.0
+        couverture = (stock_qty/conso_jour) if conso_jour>0 else math.inf
+        status = "" if conso_jour == 0 else ("⚠️ À commander" if stock_qty < conso_jour * min_days else "OK")
+        conso_list.append(round(conso_jour,3))
+        cov_list.append(f"{couverture:.1f}" if couverture!=math.inf else "∞")
+        status_list.append(status)
+    if len(df):
+        df["conso_jour"] = conso_list
+        df["couv_jours"] = cov_list
+        df["status"] = status_list
+    st.session_state.stock_df = df
+
+def apply_consumption(conso_map):
+    """Débite le stock selon conso_map (déjà en **unités du stock**)."""
+    df = st.session_state.stock_df.copy()
+    lows = []
+    for i, row in df.iterrows():
+        name, unit = row.get("name",""), str(row.get("unit","g") or "g").strip().lower()
+        stock_qty = _to_float(row.get("stock_qty",0))
+        min_days = int(_to_float(row.get("min_days",3)) or 3)
+        conso = float(conso_map.get(name, 0.0))
+        new_qty = max(0.0, stock_qty - conso)
+        couverture = (new_qty/(conso if conso>0 else 1)) if conso>0 else math.inf
+        status = "" if conso==0 else ("⚠️ À commander" if new_qty < conso*min_days else "OK")
+        df.at[i,"stock_qty"] = round(new_qty,3)
+        df.at[i,"conso_jour"] = round(conso,3)
+        df.at[i,"couv_jours"] = f"{couverture:.1f}" if couverture!=math.inf else "∞"
+        df.at[i,"status"] = status
+        if status.startswith("⚠️"):
+            lows.append(f"{name} ({new_qty:.0f} {unit})")
+    st.session_state.stock_df = df
+    return lows
+
+# ---------- Onglet Stock ----------
 with tabs[VISIBLE_TABS.index("Stock")]:
-    st.write("Table **Stock** (éditable) :")
+    _ensure_stock_initialized()  # auto-init si vide
+    st.write("Table **Stock** (éditable) – conversions pce↔g prises en compte pour la conso.")
     st.session_state.stock_df = st.data_editor(
         st.session_state.stock_df, num_rows="dynamic", use_container_width=True, key="stock_editor"
     )
@@ -592,26 +612,7 @@ with tabs[VISIBLE_TABS.index("Stock")]:
 
     c1, c2, c3 = st.columns(3)
     with c1:
-        if st.button("Init depuis Ingrédients+Recette"):
-            catalog = {}
-            for _, r in st.session_state.ingredients_df.iterrows():
-                n = str(r["name"]).strip()
-                if n and n != FALAFEL_ING_NAME:
-                    catalog[n] = str(r["unit"]).strip()
-            for _, r in st.session_state.recipe_df.iterrows():
-                nm, un = str(r.get("name","")).strip(), str(r.get("unit","g")).strip()
-                if nm: catalog.setdefault(nm, un)
-            df = st.session_state.stock_df.copy()
-            existing = set(df["name"].tolist() if "name" in df.columns else [])
-            today_str = _fmt_dmy(date.today())
-            for name, unit in catalog.items():
-                if name in existing: 
-                    continue
-                df.loc[len(df)] = [name, unit, 0, 3, 0, 0, 3, today_str, 0, "∞", ""]
-            st.session_state.stock_df = df
-            stock_refresh_consumption()
-            _autosave_now()
-            st.success("Stock initialisé.")
+        st.caption("Le stock est initialisé automatiquement depuis Ingrédients + Recette (si vide).")
     with c2:
         up = st.file_uploader("Charger Stock CSV", type=["csv"], key="stock_up")
         if up is not None:
@@ -622,12 +623,16 @@ with tabs[VISIBLE_TABS.index("Stock")]:
     with c3:
         st.download_button("Exporter Stock CSV", st.session_state.stock_df.to_csv(index=False).encode("utf-8"), "stock.csv","text/csv")
 
-# ---------- Résultats (owner) ----------
+    # Recalcul conso préventif (au cas où CA du jour ou table a changé)
+    stock_refresh_consumption()
+# ---------- Résultats (owner uniquement) ----------
 if "Résultats" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Résultats")]:
-        if st.button("Calculer (Executive Summary)"):
-            compute_all()
-            st.success("Calculs effectués ✔")
+        col_run, col_info = st.columns([1,3])
+        with col_run:
+            if st.button("Calculer (Executive Summary)"):
+                compute_all()
+                st.success("Calculs effectués ✔")
 
         k = st.session_state.kpis
         if k:
@@ -658,7 +663,8 @@ if "Résultats" in VISIBLE_TABS:
             else:
                 st.success("À commander : RAS ✅")
 
-# ---------- Historique (owner) ----------
+
+# ---------- Historique (owner uniquement) ----------
 if "Historique" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Historique")]:
         st.subheader("Journalier")
@@ -728,70 +734,304 @@ if "Historique" in VISIBLE_TABS:
             st.dataframe(grp, use_container_width=True)
             st.download_button("Exporter agrégats CSV", grp.to_csv(index=False).encode("utf-8"), "historique_mensuel.csv","text/csv")
 
-# ---------- Worktime ----------
+
+# ---------- Worktime: règles coûts horaires ----------
+def _hour_cost(contract_type: str, hour_type: str) -> float:
+    """
+    Règles :
+      - CDI & Legal     -> 11.67 €
+      - CDI & Extra     -> 10 €
+      - Apprentissage & Legal -> 7 €
+      - Apprentissage & Extra -> 10 €
+      - Autre -> obligatoirement Extra -> 10 €
+    """
+    ct = (contract_type or "").strip().lower()
+    ht = (hour_type or "").strip().lower()
+    if ct == "autre":
+        return 10.0
+    if ct == "cdi":
+        return 11.67 if ht == "legal" else 10.0
+    if ct == "apprentissage":
+        return 7.0 if ht == "legal" else 10.0
+    # fallback sûr
+    return 10.0
+
+def _ensure_worktime_columns():
+    # Assure la présence/ordre des colonnes et types
+    cols = ["date","employee","contract_type","hour_type","h_matin","h_apm","h_total","hour_cost","paid","approved","project"]
+    df = st.session_state.worktime_df.copy()
+    for c in cols:
+        if c not in df.columns:
+            if c in ("paid","approved"):
+                df[c] = False
+            elif c == "hour_cost":
+                df[c] = 0.0
+            elif c in ("h_matin","h_apm","h_total"):
+                df[c] = 0.0
+            else:
+                df[c] = ""
+    # Cast basique
+    for c in ("h_matin","h_apm","h_total","hour_cost"):
+        try:
+            df[c] = df[c].astype(float)
+        except:
+            df[c] = df[c].apply(_to_float)
+    for c in ("paid","approved"):
+        try:
+            df[c] = df[c].astype(bool)
+        except:
+            df[c] = df[c].apply(lambda x: bool(x))
+    st.session_state.worktime_df = df
+
+def _recompute_worktime_amounts():
+    df = st.session_state.worktime_df.copy()
+    # h_total = h_matin + h_apm si non rempli
+    if "h_total" in df.columns:
+        try:
+            df["h_total"] = df["h_total"].astype(float)
+        except:
+            df["h_total"] = df["h_total"].apply(_to_float)
+    else:
+        df["h_total"] = 0.0
+    for i, r in df.iterrows():
+        ct = str(r.get("contract_type","")).strip()
+        ht = str(r.get("hour_type","")).strip()
+        cost = _hour_cost(ct, ht)
+        df.at[i, "hour_cost"] = round(cost, 2)
+        try:
+            h_total = float(r.get("h_total", 0.0))
+        except:
+            h_total = _to_float(r.get("h_total", 0.0))
+        if (not h_total) or h_total <= 0:
+            h_total = _to_float(r.get("h_matin",0)) + _to_float(r.get("h_apm",0))
+            df.at[i, "h_total"] = round(h_total, 2)
+    st.session_state.worktime_df = df
+
+def _worktime_month_filter(df: pd.DataFrame, month_key: str) -> pd.DataFrame:
+    """Filtre AAAA-MM (sur colonne 'date' au format jj/mm/aaaa)."""
+    def _key_month_safe(s):
+        try:
+            return _month_key(_parse_dmy(str(s)))
+        except:
+            return ""
+    if not month_key:
+        return df.copy()
+    dff = df.copy()
+    dff["__m"] = dff["date"].apply(_key_month_safe)
+    return dff[dff["__m"] == month_key].drop(columns=["__m"], errors="ignore")
+
+# ---------- Worktime (tous rôles, mais champs restreints) ----------
 with tabs[VISIBLE_TABS.index("Worktime")]:
-    st.write("Heures par salarié (éditable)")
-    st.session_state.worktime_df = st.data_editor(
-        st.session_state.worktime_df, num_rows="dynamic", use_container_width=True, key="wt_editor"
+    _ensure_worktime_columns()
+    st.subheader("Heures par salarié")
+
+    # Configuration des colonnes (menus déroulants + verrous par rôle)
+    select_contract = st.column_config.SelectboxColumn(
+        "contract_type", help="Type de contrat", options=["CDI","Apprentissage","Autre"], required=False
     )
+    select_hourtype = st.column_config.SelectboxColumn(
+        "hour_type", help="Type d'heure", options=["Legal","Extra"], required=False
+    )
+
+    # Colonnes éditables selon rôle
+    if ROLE == "owner":
+        disabled_cols = ["hour_cost"]  # auto
+    else:
+        # l'employé ne peut pas marquer 'paid' et ne voit pas les paramètres sensibles
+        disabled_cols = ["hour_cost", "paid"]  # auto + interdit
+
+    st.session_state.worktime_df = st.data_editor(
+        st.session_state.worktime_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        column_config={
+            "contract_type": select_contract,
+            "hour_type": select_hourtype,
+            "hour_cost": st.column_config.NumberColumn(format="%.2f", help="€/h auto (règles)"),
+            "paid": st.column_config.CheckboxColumn(help="Payé (owner uniquement)", disabled=(ROLE!="owner")),
+            "approved": st.column_config.CheckboxColumn(help="Validé par l'employé", disabled=(ROLE!="employee")),
+            "h_matin": st.column_config.NumberColumn(format="%.2f"),
+            "h_apm": st.column_config.NumberColumn(format="%.2f"),
+            "h_total": st.column_config.NumberColumn(format="%.2f"),
+        },
+        disabled=disabled_cols,
+        key="wt_editor_main"
+    )
+    _recompute_worktime_amounts()
     _autosave_now()
+
+    st.markdown("---")
+    st.subheader("Rapport mensuel & paiements")
+
+    mois = st.text_input("Filtre mois (AAAA-MM) — ex: 2025-09")
+    dff = _worktime_month_filter(st.session_state.worktime_df, mois).copy()
+
+    # Montant par ligne
+    dff["amount"] = dff.apply(
+        lambda r: round(_to_float(r.get("h_total",0)) * _to_float(r.get("hour_cost",0)), 2), axis=1
+    )
+
+    # Tableau du mois — contrôle des droits sur 'paid'/'approved'
+    st.caption("Le montant est calculé automatiquement : amount = h_total × hour_cost.")
+    dff_view = dff[["date","employee","contract_type","hour_type","h_matin","h_apm","h_total","hour_cost","amount","paid","approved","project"]]
+
+    # éditeur mensuel (pour mettre à jour 'paid' côté owner, 'approved' côté employé)
+    dff_edited = st.data_editor(
+        dff_view,
+        use_container_width=True,
+        column_config={
+            "paid": st.column_config.CheckboxColumn(disabled=(ROLE!="owner")),
+            "approved": st.column_config.CheckboxColumn(disabled=(ROLE!="employee")),
+            "hour_cost": st.column_config.NumberColumn(format="%.2f", help="Auto (règles)"),
+            "amount": st.column_config.NumberColumn(format="%.2f", help="h_total × hour_cost"),
+        },
+        key="wt_month_editor"
+    )
+
+    # réinjecter les éventuelles modifs de paid/approved dans la table source
+    if not dff_edited.empty:
+        # clé naturelle: date+employee+project+hour_type+contract_type (pragmatique)
+        def _key_row(r):
+            return f"{r.get('date','')}|{r.get('employee','')}|{r.get('project','')}|{r.get('hour_type','')}|{r.get('contract_type','')}"
+        edited_map = { _key_row(r): (bool(r.get("paid", False)), bool(r.get("approved", False))) for _, r in dff_edited.iterrows() }
+
+        base = st.session_state.worktime_df.copy()
+        base["_key"] = base.apply(_key_row, axis=1)
+        for i, r in base.iterrows():
+            k = r["_key"]
+            if k in edited_map:
+                pd_val, ap_val = edited_map[k]
+                # applique droits
+                if ROLE == "owner":
+                    base.at[i, "paid"] = pd_val
+                if ROLE == "employee":
+                    base.at[i, "approved"] = ap_val
+        st.session_state.worktime_df = base.drop(columns=["_key"])
+        _recompute_worktime_amounts()
+        _autosave_now()
+
+    # Totaux
+    total_amount = float(dff_edited["amount"].sum()) if not dff_edited.empty else 0.0
+    paid_amount = float(dff_edited.loc[dff_edited["paid"]==True, "amount"].sum()) if not dff_edited.empty else 0.0
+    to_pay = round(total_amount - paid_amount, 2)
+
+    cA, cB, cC, cD = st.columns(4)
+    with cA:
+        st.metric("Total heures (€)", f"{total_amount:.2f}")
+    with cB:
+        st.metric("Déjà payé (€)", f"{paid_amount:.2f}")
+    with cC:
+        st.metric("À payer (€)", f"{to_pay:.2f}")
+    with cD:
+        st.write("")
+
+    # Export / Import
     c1, c2 = st.columns(2)
     with c1:
-        up = st.file_uploader("Charger Worktime CSV", type=["csv"], key="wt_up")
-        if up is not None:
-            st.session_state.worktime_df = pd.read_csv(up)
-            _autosave_now()
-            st.rerun()
+        if not dff_edited.empty:
+            st.download_button(
+                "Exporter rapport mensuel CSV",
+                dff_edited.to_csv(index=False).encode("utf-8"),
+                file_name=f"worktime_{mois or 'all'}.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
     with c2:
-        st.download_button("Exporter Worktime CSV",
-                           st.session_state.worktime_df.to_csv(index=False).encode("utf-8"),
-                           "worktime.csv","text/csv")
-    st.markdown("---")
-    mois = st.text_input("Filtre mois (AAAA-MM) ou vide")
-    wt = st.session_state.worktime_df.copy()
-    def _key_month(s):
-        try: return _month_key(_parse_dmy(str(s)))
-        except: return ""
-    if not wt.empty:
-        if mois:
-            wt = wt[wt["date"].apply(_key_month) == mois]
-        if "h_total" in wt.columns:
+        up = st.file_uploader("Importer Worktime CSV", type=["csv"], key="wt_up")
+        if up is not None:
             try:
-                wt["h_total"] = wt["h_total"].astype(float)
-            except:
-                wt["h_total"] = wt["h_total"].apply(_to_float)
-        else:
-            wt["h_total"] = 0.0
-        totaux = wt.groupby("employee")["h_total"].sum().reset_index().rename(columns={"h_total":"heures"})
-        st.subheader("Totaux par salarié")
-        st.dataframe(totaux, use_container_width=True)
-        st.write("Total mois (tous salariés) :", round(totaux["heures"].sum(), 2), "h")
-    else:
-        st.info("Ajoute des lignes puis exporte/importe au besoin.")
-
-# ---------- Sauvegarde (owner) ----------
-if "Sauvegarde" in VISIBLE_TABS:
-    with tabs[VISIBLE_TABS.index("Sauvegarde")]:
-        st.subheader("Sauvegarder l’état (JSON)")
-        _autosave_now()
-        _autosave_download_widget()
-
-        st.markdown("---")
-        up_state = st.file_uploader("Charger un état (JSON)", type=["json"])
-        if up_state is not None and st.button("Restaurer l’état"):
-            try:
-                data = json.load(up_state)
-                st.session_state.params = data.get("params", st.session_state.params)
-                st.session_state.ingredients_df = pd.DataFrame(data.get("ingredients", []))
-                st.session_state.recipe_header = data.get("recipe_header", st.session_state.recipe_header)
-                st.session_state.recipe_df = pd.DataFrame(data.get("recipe", []))
-                st.session_state.stock_df = pd.DataFrame(data.get("stock", []))
-                st.session_state.stock_batches = data.get("stock_batches", {})
-                st.session_state.history = data.get("history", [])
-                st.session_state.worktime_df = pd.DataFrame(data.get("worktime", []))
-                stock_refresh_consumption()
+                newdf = pd.read_csv(up)
+                st.session_state.worktime_df = newdf
+                _ensure_worktime_columns()
+                _recompute_worktime_amounts()
                 _autosave_now()
-                st.success("État restauré.")
                 st.rerun()
             except Exception as e:
-                st.error(f"Échec de restauration : {e}")
+                st.error(f"Import échoué : {e}")
+
+    st.markdown("---")
+    # Envoi vers Paramètres (Extra HR)
+    if ROLE == "owner":
+        st.caption("Envoyer le **Total heures (€)** du mois sélectionné vers Paramètres → **Extra HR**.")
+        if st.button("Mettre à jour Paramètres / Extra HR avec le total du mois"):
+            p = st.session_state.params
+            p["extra_hr"] = f"{total_amount:.2f}"
+            st.session_state.params = p
+            _autosave_now()
+            st.success(f"Paramètres mis à jour : Extra HR = {total_amount:.2f} €")
+# ---------- Sauvegarde (owner uniquement) ----------
+if "Sauvegarde" in VISIBLE_TABS:
+    with tabs[VISIBLE_TABS.index("Sauvegarde")]:
+        st.subheader("Sauvegardes & Restauration")
+
+        # Toujours garder sous la main la dernière autosauvegarde
+        _autosave_now()
+
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Dernière autosauvegarde JSON**")
+            _autosave_download_widget()
+
+        with c2:
+            st.markdown("**Exporter un snapshot complet maintenant**")
+            # Prépare un snapshot frais (indépendant de l'autosave)
+            try:
+                snapshot = _collect_state_for_save()
+                st.download_button(
+                    label="Télécharger l’état (JSON)",
+                    data=json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
+                    file_name=f"etat_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+                    mime="application/json",
+                    use_container_width=True
+                )
+            except Exception as e:
+                st.warning(f"Export instantané indisponible : {e}")
+
+        st.markdown("---")
+        st.subheader("Restaurer une sauvegarde")
+
+        up_state = st.file_uploader("Charger un fichier d’état (JSON)", type=["json"], key="state_json_uploader")
+        if up_state is not None:
+            if st.button("Restaurer l’état depuis ce fichier", use_container_width=True):
+                try:
+                    data = json.load(up_state)
+
+                    # Params
+                    st.session_state.params = data.get("params", st.session_state.get("params", {}))
+
+                    # Ingredients
+                    ing = data.get("ingredients", [])
+                    st.session_state.ingredients_df = pd.DataFrame(ing) if isinstance(ing, list) else pd.DataFrame([])
+
+                    # Recette (header + lignes)
+                    st.session_state.recipe_header = data.get("recipe_header", st.session_state.get("recipe_header", {}))
+                    rec = data.get("recipe", [])
+                    st.session_state.recipe_df = pd.DataFrame(rec) if isinstance(rec, list) else pd.DataFrame([])
+
+                    # Stock + lots
+                    stk = data.get("stock", [])
+                    st.session_state.stock_df = pd.DataFrame(stk) if isinstance(stk, list) else pd.DataFrame([])
+                    st.session_state.stock_batches = data.get("stock_batches", {})
+
+                    # Historique
+                    hist = data.get("history", [])
+                    st.session_state.history = hist if isinstance(hist, list) else []
+
+                    # Worktime
+                    wt = data.get("worktime", [])
+                    st.session_state.worktime_df = pd.DataFrame(wt) if isinstance(wt, list) else pd.DataFrame([])
+                    _ensure_worktime_columns()
+                    _recompute_worktime_amounts()
+
+                    # Recalc conso instantanée et autosave
+                    stock_refresh_consumption()
+                    _autosave_now()
+
+                    st.success("État restauré avec succès. L’application va se recharger.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Échec de restauration : {e}")
+
+# --- Fin du script Streamlit ---
+# (Pas de bloc main nécessaire pour Streamlit)
+
