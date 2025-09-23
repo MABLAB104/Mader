@@ -439,7 +439,7 @@ def replay_period(start: date, end: date, override_first_ca: float|None = None):
 
 # ================== UI ==================
 st.set_page_config(page_title="Falafel Exec Summary (Streamlit)", layout="wide")
-st.title("Executive Summary – Streamlit (mobile)")
+st.title("DASHBOARD-MADER")
 
 tabs = st.tabs(["Paramètres", "Ingrédients", "Recette", "Stock", "Résultats", "Historique", "Worktime", "Sauvegarde"])
 
