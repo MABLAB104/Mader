@@ -467,28 +467,57 @@ if "Résultats" in VISIBLE_TABS:
 if "Historique" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Historique")]:
         st.subheader("Historique des snapshots")
+
         colH1, colH2 = st.columns(2)
         with colH1:
             st.write("Enregistre un snapshot pour suivre l'évolution.")
             if st.session_state.get("kpis") and st.button("Ajouter le snapshot du moment"):
+                # Copie des KPIs SANS la structure non tabulaire 'mpx_detail'
+                k = dict(st.session_state.kpis)
+                mpx_detail_list = k.pop("mpx_detail", [])
+
                 snap = {
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "params": {**st.session_state.params},
-                    "kpis": {**st.session_state.kpis},
+                    "params": dict(st.session_state.params),
+                    "kpis": k,
+                    # On conserve le détail sous forme de texte JSON pour consultation/export
+                    "mpx_detail_json": json.dumps(mpx_detail_list, ensure_ascii=False),
                 }
                 st.session_state.history.append(snap)
                 _autosave_now()
                 st.success("Snapshot ajouté.")
+
         with colH2:
             if st.session_state.history:
+                # Aplatit les snapshots pour affichage
                 df_hist = pd.json_normalize(st.session_state.history, sep=".")
+
+                # 1) Colonnes contenant des listes/dicts -> JSON (empêche ArrowTypeError)
+                def _is_nested(v):
+                    return isinstance(v, (list, dict, tuple, set))
+                for col in df_hist.columns:
+                    if df_hist[col].map(_is_nested).any():
+                        df_hist[col] = df_hist[col].map(
+                            lambda v: json.dumps(v, ensure_ascii=False) if _is_nested(v) else v
+                        )
+
+                # 2) En dernier recours, on cast les colonnes object restantes en string
+                for col in df_hist.select_dtypes(include="object").columns:
+                    try:
+                        df_hist[col] = df_hist[col].astype(str)
+                    except Exception:
+                        pass
+
                 st.dataframe(df_hist, use_container_width=True)
-                st.download_button("Exporter l'historique (CSV)",
+                st.download_button(
+                    "Exporter l'historique (CSV)",
                     df_hist.to_csv(index=False).encode("utf-8"),
-                    "historique.csv","text/csv", use_container_width=True)
+                    "historique.csv",
+                    "text/csv",
+                    use_container_width=True
+                )
             else:
                 st.info("Aucun snapshot pour le moment.")
-
 # ---------- Worktime ----------
 if "Worktime" in VISIBLE_TABS:
     with tabs[VISIBLE_TABS.index("Worktime")]:
